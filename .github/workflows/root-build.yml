@@ -1,0 +1,25 @@
+name: Root Write Build
+on:
+  push:
+    branches: [ root-write ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build release (debug signing fallback)
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleModernRelease --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WABTest-root-write
+          path: app/build/outputs/apk/modern/release/*.apk

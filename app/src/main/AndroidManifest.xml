@@ -4,6 +4,16 @@
     <application
         android:description="@string/module_desc"
         android:icon="@drawable/icon_wabtest"
-        android:label="@string/module_name" />
+        android:label="@string/module_name">
+        <activity
+            android:name=".root.RootActivity"
+            android:exported="true"
+            android:label="WABTest Root">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
 
 </manifest>

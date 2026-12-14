@@ -1,0 +1,122 @@
+package io.github.hdshare.wabtest.root
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import io.github.hdshare.wabtest.core.test.ConfigItem
+import io.github.hdshare.wabtest.core.test.ConfigType
+import io.github.hdshare.wabtest.core.test.ConfigUiType
+import io.github.hdshare.wabtest.core.test.TestItem
+import io.github.hdshare.wabtest.util.JsonUtil
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class RootActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    RootScreen()
+                }
+            }
+        }
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RootScreen() {
+        var status by remember { mutableStateOf("准备中…") }
+        val configs = remember { mutableStateListOf<ConfigItem>() }
+        val values = remember { mutableStateListOf<String>() }
+        var store by remember { mutableStateOf<RootExptStore?>(null) }
+        val scope = rememberCoroutineScope()
+
+        LaunchedEffect(Unit) {
+            withContext(Dispatchers.IO) {
+                try {
+                    val items = assets.open("test.json").bufferedReader().use {
+                        JsonUtil.fromJson<List<TestItem>>(it.readText())
+                    }.flatMap { it.configs }
+                    val s = RootExptStore.open(this@RootActivity)
+                    withContext(Dispatchers.Main) {
+                        store = s
+                        configs.addAll(items)
+                        values.addAll(items.map { s.getValue(it) ?: "" })
+                        status = "已通过 root 读取微信 MMKV（uin=${s.uin}），改动后点保存写回"
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) { status = "失败：${e.message}" }
+                }
+            }
+        }
+
+        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            Text("WABTest Root 直写（不 Hook）", style = MaterialTheme.typography.titleLarge)
+            Text(status, modifier = Modifier.padding(vertical = 8.dp))
+            Button(
+                onClick = {
+                    val s = store ?: return@Button
+                    scope.launch(Dispatchers.IO) {
+                        try {
+                            configs.forEachIndexed { i, c -> s.putValue(c, values[i]) }
+                            s.writeBack()
+                            withContext(Dispatchers.Main) {
+                                status = "已写回微信 MMKV，冷启动微信生效"
+                            }
+                        } catch (e: Exception) {
+                            withContext(Dispatchers.Main) { status = "写回失败：${e.message}" }
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("保存并写回微信（会强停微信）") }
+
+            LazyColumn(modifier = Modifier.weight(1f)) {
+                items(configs.indices.toList()) { i ->
+                    val c = configs[i]
+                    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(c.name.ifBlank { c.key })
+                            Text("${c.key} = ${values.getOrNull(i) ?: ""}",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        Button(onClick = {
+                            values[i] = nextValue(c, values[i])
+                        }) { Text("切换") }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun nextValue(c: ConfigItem, cur: String): String = when (c.ui.type) {
+        ConfigUiType.SWITCH ->
+            if (cur == c.ui.values.on) c.ui.values.off else c.ui.values.on
+        ConfigUiType.SINGLE_CHOICE -> {
+            val opts = c.ui.options.map { it.value }
+            if (opts.isEmpty()) cur else opts[(opts.indexOf(cur) + 1).mod(opts.size)]
+        }
+        ConfigUiType.INPUT -> if (cur == "1") "0" else "1"
+    }
+}
