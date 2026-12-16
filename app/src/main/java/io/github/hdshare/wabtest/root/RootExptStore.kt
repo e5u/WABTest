@@ -39,7 +39,7 @@ class RootExptStore private constructor(
 
         /**
          * su 执行方式。关键坑：从应用进程 fork 的 su 继承应用的挂载命名空间，
-         * Android 的应用数据隔离会把 /data/user/*/<其他应用> 遮住，
+         * Android 的应用数据隔离会把 其他应用的数据目录 遮住，
          * 于是 root 明明给了、id 也是 0，却看不到 com.tencent.mm 目录。
          * 必须切到全局挂载命名空间：KernelSU/APatch 用 nsenter -t 1 -m，
          * Magisk 用 su -mm（mount-master）。首次调用时逐个探测，
