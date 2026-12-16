@@ -54,6 +54,7 @@ class RootExptStore private constructor(
                     [ -f "${'$'}f" ] && ls -t "${'$'}f"
                   done
                 done
+                true
             """.trimIndent()
             val found = su(script).lines().map { it.trim() }
                 .filter { it.endsWith("_WxExptAppKeyMmkv") }

@@ -7,7 +7,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
@@ -52,26 +54,39 @@ class RootActivity : ComponentActivity() {
         var store by remember { mutableStateOf<RootExptStore?>(null) }
         val scope = rememberCoroutineScope()
 
-        LaunchedEffect(Unit) {
+        var retry by remember { mutableStateOf(0) }
+        LaunchedEffect(retry) {
             withContext(Dispatchers.IO) {
                 try {
+                    // 先加载配置列表，root 读取失败也不能白屏
                     val items = assets.open("test.json").bufferedReader().use {
                         JsonUtil.fromJson<List<TestItem>>(it.readText())
                     }.flatMap { it.configs }
+                    withContext(Dispatchers.Main) {
+                        if (configs.isEmpty()) {
+                            configs.addAll(items)
+                            values.addAll(items.map { "" })
+                        }
+                        status = "正在通过 root 读取微信 MMKV…（弹窗请允许）"
+                    }
                     val s = RootExptStore.open(this@RootActivity)
                     withContext(Dispatchers.Main) {
                         store = s
-                        configs.addAll(items)
-                        values.addAll(items.map { s.getValue(it) ?: "" })
-                        status = "已通过 root 读取微信 MMKV（uin=${s.uin}），改动后点保存写回"
+                        items.forEachIndexed { i, c -> values[i] = s.getValue(c) ?: "" }
+                        status = "已读取微信 MMKV（uin=${s.uin}），共 ${items.size} 项，改动后点保存写回"
                     }
                 } catch (e: Exception) {
-                    withContext(Dispatchers.Main) { status = "失败：${e.message}" }
+                    withContext(Dispatchers.Main) {
+                        status = "root 读取失败：${e.message}\n确认已给本应用 root 权限、微信已登录，点下方重试"
+                    }
                 }
             }
         }
 
-        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        Column(
+            modifier = Modifier.fillMaxSize()
+                .statusBarsPadding().navigationBarsPadding().padding(16.dp)
+        ) {
             Text("WABTest Root 直写（不 Hook）", style = MaterialTheme.typography.titleLarge)
             Text(status, modifier = Modifier.padding(vertical = 8.dp))
             Button(
@@ -90,7 +105,12 @@ class RootActivity : ComponentActivity() {
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
-            ) { Text("保存并写回微信（会强停微信）") }
+            ) { Text(if (store == null) "保存并写回微信（root 未就绪）" else "保存并写回微信（会强停微信）") }
+            if (store == null) {
+                Button(onClick = { retry++ }, modifier = Modifier.fillMaxWidth()) {
+                    Text("重试 root 读取")
+                }
+            }
 
             LazyColumn(modifier = Modifier.weight(1f)) {
                 items(configs.indices.toList()) { i ->
