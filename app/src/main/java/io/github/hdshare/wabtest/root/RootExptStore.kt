@@ -37,11 +37,73 @@ class RootExptStore private constructor(
     companion object {
         private const val FAKE_EXPT_ID = 99999
 
-        fun su(vararg cmds: String): String {
-            val p = ProcessBuilder("su", "-c", cmds.joinToString(" && "))
-                .redirectErrorStream(true).start()
+        /**
+         * su 执行方式。关键坑：从应用进程 fork 的 su 继承应用的挂载命名空间，
+         * Android 的应用数据隔离会把 /data/user/*/<其他应用> 遮住，
+         * 于是 root 明明给了、id 也是 0，却看不到 com.tencent.mm 目录。
+         * 必须切到全局挂载命名空间：KernelSU/APatch 用 nsenter -t 1 -m，
+         * Magisk 用 su -mm（mount-master）。首次调用时逐个探测，
+         * 选第一个能看见微信目录的方式并缓存；都看不见时选第一个能执行的，
+         * 报错诊断里会带上探测结果。
+         */
+        private enum class SuMode { NSENTER, MOUNT_MASTER, PLAIN }
+
+        @Volatile
+        private var suMode: SuMode? = null
+
+        @Volatile
+        var suDiag: String = ""
+            private set
+
+        private fun runSu(mode: SuMode, script: String): Pair<Int, String> {
+            val argv = when (mode) {
+                // 脚本 base64 传输，避免多层引号转义把 $、* 吃掉
+                SuMode.NSENTER -> {
+                    val b64 = android.util.Base64.encodeToString(
+                        script.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP
+                    )
+                    listOf(
+                        "su", "-c",
+                        "nsenter -t 1 -m /system/bin/sh -c 'echo $b64 | base64 -d | /system/bin/sh'"
+                    )
+                }
+                SuMode.MOUNT_MASTER -> listOf("su", "-mm", "-c", script)
+                SuMode.PLAIN -> listOf("su", "-c", script)
+            }
+            val p = ProcessBuilder(argv).redirectErrorStream(true).start()
             val out = p.inputStream.bufferedReader().readText()
-            val code = p.waitFor()
+            return p.waitFor() to out
+        }
+
+        private fun probeSuMode(): SuMode {
+            suMode?.let { return it }
+            val probe = "ls -d /data/user/*/com.tencent.mm /data/data/com.tencent.mm " +
+                "2>/dev/null; echo __WAB_OK__; id"
+            var firstWorking: SuMode? = null
+            val diag = StringBuilder()
+            for (mode in SuMode.entries) {
+                val (code, out) = runCatching { runSu(mode, probe) }
+                    .getOrElse { -1 to it.message.orEmpty() }
+                val works = code == 0 && out.contains("__WAB_OK__")
+                val seesWeChat = out.contains("com.tencent.mm")
+                diag.appendLine("$mode: code=$code 可执行=$works 看见微信=$seesWeChat")
+                if (works && firstWorking == null) firstWorking = mode
+                if (works && seesWeChat) {
+                    suDiag = diag.toString().trim()
+                    suMode = mode
+                    return mode
+                }
+            }
+            suDiag = diag.toString().trim()
+            val chosen = firstWorking
+                ?: throw IllegalStateException("su 全部方式失败（root 没给？）\n$suDiag")
+            suMode = chosen
+            return chosen
+        }
+
+        fun su(vararg cmds: String): String {
+            val script = cmds.joinToString(" && ")
+            val (code, out) = runSu(probeSuMode(), script)
             if (code != 0) throw IllegalStateException("su 失败($code): $out")
             return out
         }
@@ -50,7 +112,7 @@ class RootExptStore private constructor(
         private fun discover(): Pair<String, String> {
             // 1) 各用户/分身的微信目录里 find WxExpt 文件，跳过 MicroMsg
             val findScript = """
-                for base in /data/user/*/com.tencent.mm /data/user_de/*/com.tencent.mm /data/data/com.tencent.mm; do
+                for base in /data/user/*/com.tencent.mm /data/user_de/*/com.tencent.mm /data/data/com.tencent.mm /proc/1/root/data/user/*/com.tencent.mm /proc/1/root/data/data/com.tencent.mm; do
                   [ -d "${'$'}base" ] || continue
                   find "${'$'}base" -path '*/MicroMsg' -prune -o -type f \( -name '*_WxExptAppKeyMmkv' -o -name '*_WxExptAppIdMmkv' \) -print 2>/dev/null
                 done
@@ -63,8 +125,9 @@ class RootExptStore private constructor(
                     ?: return@mapNotNull null
                 val dir = path.substringBeforeLast('/')
                 // AppKey 优先于 AppId，主用户优先于分身
-                val score = (if (path.endsWith("AppKeyMmkv")) 0 else 2) +
-                    (if (dir.startsWith("/data/user/0/")) 0 else 1)
+                val score = (if (path.endsWith("AppKeyMmkv")) 0 else 4) +
+                    (if (dir.contains("/data/user/0/")) 0 else 2) +
+                    (if (dir.startsWith("/proc/1/root/")) 1 else 0)
                 Triple(dir, m.groupValues[1], score)
             }.sortedBy { it.third }
             if (candidates.isNotEmpty()) {
@@ -75,9 +138,13 @@ class RootExptStore private constructor(
             // 2) 文件还没生成：找微信目录 + prefs 里的 default_uin，新建
             val bases = su(
                 "for b in /data/user/*/com.tencent.mm /data/user_de/*/com.tencent.mm " +
-                    "/data/data/com.tencent.mm; do [ -d \"\$b\" ] && echo \"\$b\"; done; true"
+                    "/data/data/com.tencent.mm /proc/1/root/data/user/*/com.tencent.mm " +
+                    "/proc/1/root/data/data/com.tencent.mm; do [ -d \"\$b\" ] && echo \"\$b\"; done; true"
             ).lines().map { it.trim() }.filter { it.endsWith("com.tencent.mm") }.distinct()
-            val orderedBases = bases.sortedBy { if (it.startsWith("/data/user/0/")) 0 else 1 }
+            val orderedBases = bases.sortedBy {
+                (if (it.contains("/data/user/0/")) 0 else 2) +
+                    (if (it.startsWith("/proc/1/root/")) 1 else 0)
+            }
             for (base in orderedBases) {
                 val prefs = su(
                     "cat $base/shared_prefs/system_config_prefs.xml 2>/dev/null || true"
@@ -99,6 +166,8 @@ class RootExptStore private constructor(
             // 3) 实在找不到：报错带诊断，截图就能看出卡在哪
             val diag = buildString {
                 appendLine("微信目录: ${if (bases.isEmpty()) "无（root 看不到 /data/user/*/com.tencent.mm）" else bases.joinToString()}")
+                appendLine("su 探测:\n$suDiag")
+                appendLine("id: " + su("id; ls /data/user 2>&1; true").trim())
                 for (base in orderedBases.take(2)) {
                     val ls = su("ls $base/files/mmkv 2>&1 | head -20; true")
                         .replace(Regex("""\d{5,}"""), "#####")
