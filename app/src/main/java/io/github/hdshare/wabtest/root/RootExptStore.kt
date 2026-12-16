@@ -12,16 +12,21 @@ import java.io.File
 
 /**
  * 不 Hook 的 root 直写实现：
- * 微信 AB 实验数据在 /data/data/com.tencent.mm/files/mmkv/ 下两个 MMKV 文件
+ * 微信 AB 实验数据在微信数据目录 files/mmkv/ 下两个 MMKV 文件
  * （{uin}_WxExptAppKeyMmkv: key->exptId，{uin}_WxExptAppIdMmkv: exptId->ExptItem JSON），
  * Repairer 在同目录 Repairer 文件。root 拷出到本应用目录，用官方 MMKV 库
  * 按与 Hook 版 ExptManager 相同的逻辑修改，再拷回并恢复属主/权限/SELinux 上下文。
+ *
+ * 定位不假设固定路径：各用户/分身目录下 find WxExpt 文件（跳过 MicroMsg 大目录），
+ * AppKey/AppId 任一命中即可反推 uin 与 mmkv 目录；两个文件都还没生成时
+ * （微信未拉到 AB 配置），用 system_config_prefs 的 default_uin 按 Hook 版
+ * mmkvWithID 的做法新建，写回时在微信 mmkv 目录落文件。
  */
 class RootExptStore private constructor(
-    val uin: Int,
+    val uin: String,
     private val localDir: File,
     private val owner: String,
-    private val wxData: String,
+    private val mmkvDir: String,
 ) {
     private val appKeyName = "${uin}_WxExptAppKeyMmkv"
     private val appIdName = "${uin}_WxExptAppIdMmkv"
@@ -41,71 +46,91 @@ class RootExptStore private constructor(
             return out
         }
 
-        // 微信数据目录不固定：/data/data 只是 /data/user/0 的软链，部分 ROM/多用户/
-        // 应用分身下 shared_prefs/system_config_prefs.xml 不存在或不在主用户。
-        // 不依赖 prefs，直接扫描各用户目录下 files/mmkv/*_WxExptAppKeyMmkv，
-        // 文件名前缀即 uin；多候选时取最近修改的（当前登录账号）。
-        private fun discover(): Pair<String, Int> {
-            val script = """
-                for base in /data/user/0/com.tencent.mm /data/data/com.tencent.mm \
-                    /data/user_de/0/com.tencent.mm /data/user/*/com.tencent.mm \
-                    /data/user_de/*/com.tencent.mm; do
-                  for f in ${'$'}base/files/mmkv/*_WxExptAppKeyMmkv; do
-                    [ -f "${'$'}f" ] && ls -t "${'$'}f"
-                  done
+        /** 返回 mmkv 目录 to uin（字符串，防 uin 超 Int 范围）。 */
+        private fun discover(): Pair<String, String> {
+            // 1) 各用户/分身的微信目录里 find WxExpt 文件，跳过 MicroMsg
+            val findScript = """
+                for base in /data/user/*/com.tencent.mm /data/user_de/*/com.tencent.mm /data/data/com.tencent.mm; do
+                  [ -d "${'$'}base" ] || continue
+                  find "${'$'}base" -path '*/MicroMsg' -prune -o -type f \( -name '*_WxExptAppKeyMmkv' -o -name '*_WxExptAppIdMmkv' \) -print 2>/dev/null
                 done
                 true
             """.trimIndent()
-            val found = su(script).lines().map { it.trim() }
-                .filter { it.endsWith("_WxExptAppKeyMmkv") }
-                .distinct()
-            // ls -t 逐个输出无法跨文件排序，改按文件名前缀解析后优先主用户目录
+            val found = su(findScript).lines().map { it.trim() }
+                .filter { it.contains("_WxExptApp") }.distinct()
             val candidates = found.mapNotNull { path ->
-                val uin = Regex("""/(\d+)_WxExptAppKeyMmkv$""")
-                    .find(path)?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
-                val base = path.removeSuffix("/files/mmkv/${uin}_WxExptAppKeyMmkv")
-                base to uin
-            }.distinct()
-            if (candidates.isEmpty()) {
-                // 兜底：旧版 prefs 路径（各用户目录都试）
-                val prefs = su(
-                    "cat /data/user/0/com.tencent.mm/shared_prefs/system_config_prefs.xml " +
-                        "/data/data/com.tencent.mm/shared_prefs/system_config_prefs.xml " +
-                        "/data/user/*/com.tencent.mm/shared_prefs/system_config_prefs.xml 2>/dev/null || true"
-                )
-                val uin = Regex("""name="default_uin"\s+value="(\d+)"""")
-                    .find(prefs)?.groupValues?.get(1)?.toInt()
-                if (uin != null) return "/data/user/0/com.tencent.mm" to uin
-                throw IllegalStateException(
-                    "找不到微信 AB 数据（*_WxExptAppKeyMmkv），微信登录过吗？已扫描 /data/user/* 与 /data/data"
-                )
+                val m = Regex("""/(\d+)_WxExptApp(?:Key|Id)Mmkv$""").find(path)
+                    ?: return@mapNotNull null
+                val dir = path.substringBeforeLast('/')
+                // AppKey 优先于 AppId，主用户优先于分身
+                val score = (if (path.endsWith("AppKeyMmkv")) 0 else 2) +
+                    (if (dir.startsWith("/data/user/0/")) 0 else 1)
+                Triple(dir, m.groupValues[1], score)
+            }.sortedBy { it.third }
+            if (candidates.isNotEmpty()) {
+                val (dir, uin, _) = candidates.first()
+                return dir to uin
             }
-            return candidates.firstOrNull { it.first.startsWith("/data/user/0/") }
-                ?: candidates.first()
+
+            // 2) 文件还没生成：找微信目录 + prefs 里的 default_uin，新建
+            val bases = su(
+                "for b in /data/user/*/com.tencent.mm /data/user_de/*/com.tencent.mm " +
+                    "/data/data/com.tencent.mm; do [ -d \"\$b\" ] && echo \"\$b\"; done; true"
+            ).lines().map { it.trim() }.filter { it.endsWith("com.tencent.mm") }.distinct()
+            val orderedBases = bases.sortedBy { if (it.startsWith("/data/user/0/")) 0 else 1 }
+            for (base in orderedBases) {
+                val prefs = su(
+                    "cat $base/shared_prefs/system_config_prefs.xml 2>/dev/null || true"
+                )
+                val raw = Regex("""name="default_uin"\s+value="(-?\d+)"""")
+                    .find(prefs)?.groupValues?.get(1) ?: continue
+                val uin = raw.toLongOrNull()?.let {
+                    if (it < 0) (it + 4294967296L).toString() else it.toString()
+                } ?: continue
+                if (uin == "0") continue
+                // mmkv 目录：已有 Repairer/mmvk 目录就用它，否则 files/mmkv
+                val mmkvDir = su(
+                    "for d in $base/files/mmkv $base/files/MMKV $base/mmkv; do " +
+                        "[ -d \"\$d\" ] && echo \"\$d\" && break; done; true"
+                ).trim().ifBlank { "$base/files/mmkv" }
+                return mmkvDir to uin
+            }
+
+            // 3) 实在找不到：报错带诊断，截图就能看出卡在哪
+            val diag = buildString {
+                appendLine("微信目录: ${if (bases.isEmpty()) "无（root 看不到 /data/user/*/com.tencent.mm）" else bases.joinToString()}")
+                for (base in orderedBases.take(2)) {
+                    val ls = su("ls $base/files/mmkv 2>&1 | head -20; true")
+                        .replace(Regex("""\d{5,}"""), "#####")
+                    appendLine("$base/files/mmkv:\n$ls")
+                    val prefsLs = su("ls $base/shared_prefs 2>&1 | head -20; true")
+                    appendLine("$base/shared_prefs:\n$prefsLs")
+                }
+            }
+            throw IllegalStateException("找不到微信 AB 数据，也读不到 default_uin。\n$diag")
         }
 
         fun open(context: Context): RootExptStore {
             su("id")
-            val (wxData, uin) = discover()
+            val (mmkvDir, uin) = discover()
             val localDir = File(context.filesDir, "mmkv_root").apply { mkdirs() }
             val names = listOf(
                 "${uin}_WxExptAppKeyMmkv", "${uin}_WxExptAppIdMmkv", "Repairer"
             )
-            val owner = su("stat -c %u:%g $wxData/files/mmkv/${names[0]}").trim()
-            // 强停微信，避免其内存缓存写回覆盖；备份原文件
+            // 属主取 mmkv 目录的（文件可能还不存在）；强停微信避免内存缓存写回覆盖
+            val owner = su("stat -c %u:%g $mmkvDir 2>/dev/null || stat -c %u:%g ${mmkvDir.substringBeforeLast('/')}").trim()
             su("am force-stop com.tencent.mm")
-            val backup = "$wxData/files/mmkv/.wabtest_backup"
-            su("mkdir -p $backup")
+            su("mkdir -p $mmkvDir/.wabtest_backup")
             for (n in names) {
                 su(
-                    "cp -f $wxData/files/mmkv/$n $backup/$n 2>/dev/null || true",
-                    "cp -f $wxData/files/mmkv/$n ${localDir.absolutePath}/$n 2>/dev/null || touch ${localDir.absolutePath}/$n",
-                    "cp -f $wxData/files/mmkv/$n.crc ${localDir.absolutePath}/$n.crc 2>/dev/null || true",
+                    "cp -f $mmkvDir/$n $mmkvDir/.wabtest_backup/$n 2>/dev/null || true",
+                    "cp -f $mmkvDir/$n ${localDir.absolutePath}/$n 2>/dev/null || touch ${localDir.absolutePath}/$n",
+                    "cp -f $mmkvDir/$n.crc ${localDir.absolutePath}/$n.crc 2>/dev/null || true",
                 )
             }
             su("chown -R ${android.os.Process.myUid()}:${android.os.Process.myUid()} ${localDir.absolutePath}")
             MMKV.initialize(context, localDir.absolutePath)
-            return RootExptStore(uin, localDir, owner, wxData)
+            return RootExptStore(uin, localDir, owner, mmkvDir)
         }
     }
 
@@ -152,13 +177,14 @@ class RootExptStore private constructor(
     fun writeBack() {
         listOf(appKeyMmkv, appIdMmkv, repairerMmkv).forEach { it.sync() }
         su("am force-stop com.tencent.mm")
+        su("mkdir -p $mmkvDir")
         for (n in listOf(appKeyName, appIdName, "Repairer")) {
             su(
-                "cp -f ${localDir.absolutePath}/$n $wxData/files/mmkv/$n",
-                "cp -f ${localDir.absolutePath}/$n.crc $wxData/files/mmkv/$n.crc 2>/dev/null || true",
-                "chown $owner $wxData/files/mmkv/$n $wxData/files/mmkv/$n.crc 2>/dev/null || chown $owner $wxData/files/mmkv/$n",
-                "chmod 600 $wxData/files/mmkv/$n",
-                "restorecon $wxData/files/mmkv/$n 2>/dev/null || true",
+                "cp -f ${localDir.absolutePath}/$n $mmkvDir/$n",
+                "cp -f ${localDir.absolutePath}/$n.crc $mmkvDir/$n.crc 2>/dev/null || true",
+                "chown $owner $mmkvDir/$n $mmkvDir/$n.crc 2>/dev/null || chown $owner $mmkvDir/$n",
+                "chmod 600 $mmkvDir/$n",
+                "restorecon $mmkvDir/$n 2>/dev/null || true",
             )
         }
     }

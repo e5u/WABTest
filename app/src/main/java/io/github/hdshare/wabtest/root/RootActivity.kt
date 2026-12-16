@@ -73,7 +73,7 @@ class RootActivity : ComponentActivity() {
                     withContext(Dispatchers.Main) {
                         store = s
                         items.forEachIndexed { i, c -> values[i] = s.getValue(c) ?: "" }
-                        status = "已读取微信 MMKV（uin=${s.uin}），共 ${items.size} 项，改动后点保存写回"
+                        status = "已读取微信 MMKV（uin=***${s.uin.takeLast(3)}），共 ${items.size} 项，改动后点保存写回"
                     }
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) {
