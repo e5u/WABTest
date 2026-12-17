@@ -51,6 +51,7 @@ class RootActivity : ComponentActivity() {
         var status by remember { mutableStateOf("准备中…") }
         val configs = remember { mutableStateListOf<ConfigItem>() }
         val values = remember { mutableStateListOf<String>() }
+        val initial = remember { mutableStateListOf<String>() }
         var store by remember { mutableStateOf<RootExptStore?>(null) }
         val scope = rememberCoroutineScope()
 
@@ -73,7 +74,8 @@ class RootActivity : ComponentActivity() {
                     withContext(Dispatchers.Main) {
                         store = s
                         items.forEachIndexed { i, c -> values[i] = s.getValue(c) ?: "" }
-                        status = "已读取微信 MMKV（uin=***${s.uin.takeLast(3)}），共 ${items.size} 项，改动后点保存写回"
+                        initial.clear(); initial.addAll(values)
+                        status = "已读取微信 MMKV（uin=***${s.uin.takeLast(3)}），共 ${items.size} 项，改动后点保存写回\n目录：${s.targetDir}"
                     }
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) {
@@ -94,10 +96,15 @@ class RootActivity : ComponentActivity() {
                     val s = store ?: return@Button
                     scope.launch(Dispatchers.IO) {
                         try {
-                            configs.forEachIndexed { i, c -> s.putValue(c, values[i]) }
-                            s.writeBack()
+                            // 只写真正改动的项：全量写会给未下发项造空值伪造条目，
+                            // 也可能把读取后被微信更新的值刷回旧的
+                            val dirty = configs.indices.filter { values[it] != initial.getOrNull(it) }
+                            dirty.forEach { i -> s.putValue(configs[i], values[i]) }
+                            val md5 = s.writeBack()
                             withContext(Dispatchers.Main) {
-                                status = "已写回微信 MMKV，冷启动微信生效"
+                                initial.clear(); initial.addAll(values)
+                                status = "已写回 ${dirty.size} 项并校验落盘（AppId md5=$md5），冷启动微信生效\n" +
+                                    "目录：${s.targetDir}\n若冷启动后仍被服务端下发覆盖，重新保存一次"
                             }
                         } catch (e: Exception) {
                             withContext(Dispatchers.Main) { status = "写回失败：${e.message}" }

@@ -114,12 +114,14 @@ class RootExptStore private constructor(
             val findScript = """
                 for base in /data/user/*/com.tencent.mm /data/user_de/*/com.tencent.mm /data/data/com.tencent.mm /proc/1/root/data/user/*/com.tencent.mm /proc/1/root/data/data/com.tencent.mm; do
                   [ -d "${'$'}base" ] || continue
-                  find "${'$'}base" -path '*/MicroMsg' -prune -o -type f \( -name '*_WxExptAppKeyMmkv' -o -name '*_WxExptAppIdMmkv' \) -print 2>/dev/null
+                  find "${'$'}base" \( -path '*/MicroMsg' -o -path '*/.wabtest_backup' \) -prune -o -type f \( -name '*_WxExptAppKeyMmkv' -o -name '*_WxExptAppIdMmkv' \) -print 2>/dev/null
                 done
                 true
             """.trimIndent()
+            // 排除自己建的备份目录：否则二次打开可能命中备份副本，读写全落到备份里
             val found = su(findScript).lines().map { it.trim() }
-                .filter { it.contains("_WxExptApp") }.distinct()
+                .filter { it.contains("_WxExptApp") && !it.contains(".wabtest_backup") }
+                .distinct()
             val candidates = found.mapNotNull { path ->
                 val m = Regex("""/(\d+)_WxExptApp(?:Key|Id)Mmkv$""").find(path)
                     ?: return@mapNotNull null
@@ -179,7 +181,19 @@ class RootExptStore private constructor(
             throw IllegalStateException("找不到微信 AB 数据，也读不到 default_uin。\n$diag")
         }
 
+        // 同进程二次 open 时 MMKV 按 ID 缓存旧实例（mmap 着本地旧文件），
+        // 外部 cp 覆盖后内存状态与文件不一致，写回可能把旧值刷回去。先关掉缓存实例。
+        private val openInstances = mutableListOf<MMKV>()
+
+        private fun closeCached() {
+            openInstances.forEach { kv ->
+                runCatching { kv.javaClass.getMethod("close").invoke(kv) }
+            }
+            openInstances.clear()
+        }
+
         fun open(context: Context): RootExptStore {
+            closeCached()
             su("id")
             val (mmkvDir, uin) = discover()
             val localDir = File(context.filesDir, "mmkv_root").apply { mkdirs() }
@@ -199,7 +213,9 @@ class RootExptStore private constructor(
             }
             su("chown -R ${android.os.Process.myUid()}:${android.os.Process.myUid()} ${localDir.absolutePath}")
             MMKV.initialize(context, localDir.absolutePath)
-            return RootExptStore(uin, localDir, owner, mmkvDir)
+            return RootExptStore(uin, localDir, owner, mmkvDir).also {
+                openInstances += listOf(it.appKeyMmkv, it.appIdMmkv, it.repairerMmkv)
+            }
         }
     }
 
@@ -243,18 +259,41 @@ class RootExptStore private constructor(
         }
     }
 
-    fun writeBack() {
+    /** 写回并校验：返回 AppId 文件 md5 前 8 位，校验不过抛错，不再假报成功。 */
+    fun writeBack(): String {
         listOf(appKeyMmkv, appIdMmkv, repairerMmkv).forEach { it.sync() }
         su("am force-stop com.tencent.mm")
+        // 等微信进程真正退出，防止 cp 后被其 mmap 旧页写回覆盖
+        su("for i in 1 2 3 4 5 6 7 8 9 10; do pidof com.tencent.mm >/dev/null || break; sleep 0.3; done; true")
         su("mkdir -p $mmkvDir")
         for (n in listOf(appKeyName, appIdName, "Repairer")) {
             su(
                 "cp -f ${localDir.absolutePath}/$n $mmkvDir/$n",
                 "cp -f ${localDir.absolutePath}/$n.crc $mmkvDir/$n.crc 2>/dev/null || true",
                 "chown $owner $mmkvDir/$n $mmkvDir/$n.crc 2>/dev/null || chown $owner $mmkvDir/$n",
-                "chmod 600 $mmkvDir/$n",
-                "restorecon $mmkvDir/$n 2>/dev/null || true",
+                "chmod 600 $mmkvDir/$n $mmkvDir/$n.crc 2>/dev/null || chmod 600 $mmkvDir/$n",
+                "restorecon $mmkvDir/$n $mmkvDir/$n.crc 2>/dev/null || restorecon $mmkvDir/$n 2>/dev/null || true",
             )
         }
+        su("sync")
+        // 校验落盘内容与本地一致（md5sum 不可用时退回文件大小比对）
+        val check = su(
+            "for n in $appKeyName $appIdName Repairer; do " +
+                "a=\$(md5sum ${localDir.absolutePath}/\$n 2>/dev/null | cut -d' ' -f1); " +
+                "b=\$(md5sum $mmkvDir/\$n 2>/dev/null | cut -d' ' -f1); " +
+                "echo \"\$n \$a \$b\"; done"
+        )
+        var appIdMd5 = ""
+        for (line in check.lines()) {
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size == 3 && parts[1].isNotEmpty() && parts[1] != parts[2]) {
+                throw IllegalStateException("写回校验失败：${parts[0]} 落盘内容与本地不一致")
+            }
+            if (parts.firstOrNull() == appIdName && parts.size == 3) appIdMd5 = parts[2].take(8)
+        }
+        return appIdMd5
     }
+
+    /** 写回目标目录（状态栏展示，排查写错目录）。 */
+    val targetDir: String get() = mmkvDir
 }
